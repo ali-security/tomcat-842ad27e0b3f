@@ -20,9 +20,12 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.TreeSet;
@@ -107,6 +110,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     // Simple state machine (sequence of states)
     private AtomicReference<ConnectionState> connectionState = new AtomicReference<>(ConnectionState.NEW);
     private volatile long pausedNanoTime = Long.MAX_VALUE;
+    // Set once the client's connection preface has been received. When the preface is read asynchronously, a call to
+    // upgradeDispatch() may be made before this is the case.
+    private volatile boolean prefaceReceived = false;
 
     /**
      * Remote settings are settings defined by the client and sent to Tomcat
@@ -139,6 +145,19 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     // Stream concurrency control
     private AtomicInteger streamConcurrency = null;
     private Queue<StreamRunnable> queuedRunnable = null;
+    /*
+     * The runnables in queuedRunnable indexed by stream ID. The lists are only ever modified inside the atomic compute
+     * methods of the map so no further synchronization is required. This allows the runnables for a stream to be found
+     * without scanning the queue.
+     */
+    private Map<Integer,List<StreamRunnable>> queuedRunnableByStream = null;
+    /*
+     * Streams that are no longer active (so no longer count towards the limit on the number of active streams) but
+     * still have at least one runnable waiting in queuedRunnable. Modified only inside the atomic compute methods of
+     * queuedRunnableByStream. These streams still consume resources so they are included when enforcing the limit on
+     * the number of concurrent streams.
+     */
+    private final Set<Integer> retainedQueuedStreams = ConcurrentHashMap.newKeySet();
 
     // Track 'overhead' frames vs 'request/response' frames
     private final AtomicLong overheadCount;
@@ -209,6 +228,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         if (protocol.getMaxConcurrentStreamExecution() < localSettings.getMaxConcurrentStreams()) {
             streamConcurrency = new AtomicInteger(0);
             queuedRunnable = new ConcurrentLinkedQueue<>();
+            queuedRunnableByStream = new ConcurrentHashMap<>();
         }
 
         parser = getParser(connectionId);
@@ -250,8 +270,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         // Send the initial settings frame
         writeSettings();
 
-        // Make sure the client has sent a valid connection preface before we
-        // send the response to the original request over HTTP/2.
+        /*
+         * Make sure the client has sent a valid connection preface before we send the response to the original request
+         * over HTTP/2. Note that in the async case, the call below will return immediately and there will be a call
+         * back once the preface has been fully read.
+         */
         try {
             parser.readConnectionPreface(webConnection, stream);
         } catch (Http2Exception e) {
@@ -269,6 +292,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
     protected void processConnection(WebConnection webConnection, Stream stream) {
+        /*
+         * The connection preface has been received. Frame processing may start in response to OPEN_READ events.
+         */
+        prefaceReceived = true;
+
         // Send a ping to get an idea of round trip time as early as possible
         try {
             pingManager.sendPing(true);
@@ -289,12 +317,17 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     protected void processStreamOnContainerThread(Stream stream) {
         StreamProcessor streamProcessor = new StreamProcessor(this, stream, adapter, socketWrapper);
         streamProcessor.setSslSupport(sslSupport);
-        processStreamOnContainerThread(streamProcessor, SocketEvent.OPEN_READ);
+        processStreamOnContainerThread(streamProcessor, SocketEvent.OPEN_READ, true);
     }
 
 
     void processStreamOnContainerThread(StreamProcessor streamProcessor, SocketEvent event) {
-        StreamRunnable streamRunnable = new StreamRunnable(streamProcessor, event);
+        processStreamOnContainerThread(streamProcessor, event, false);
+    }
+
+
+    void processStreamOnContainerThread(StreamProcessor streamProcessor, SocketEvent event, boolean initial) {
+        StreamRunnable streamRunnable = new StreamRunnable(streamProcessor, event, initial);
         if (streamConcurrency == null) {
             socketWrapper.execute(streamRunnable);
         } else {
@@ -302,9 +335,86 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 increaseStreamConcurrency();
                 socketWrapper.execute(streamRunnable);
             } else {
-                queuedRunnable.offer(streamRunnable);
+                queueStreamRunnable(streamRunnable);
             }
         }
+    }
+
+
+    private void queueStreamRunnable(StreamRunnable streamRunnable) {
+        Stream stream = streamRunnable.getProcessor().getStream();
+        queuedRunnableByStream.compute(Integer.valueOf(stream.getIdAsInt()), (id, runnables) -> {
+            if (runnables == null) {
+                runnables = new ArrayList<>(2);
+            }
+            runnables.add(streamRunnable);
+            if (!stream.isActive()) {
+                // Reset or closed before this runnable was queued
+                retainedQueuedStreams.add(id);
+            }
+            return runnables;
+        });
+        queuedRunnable.offer(streamRunnable);
+    }
+
+
+    /**
+     * Discards a stream that is waiting for an execution slot if that stream can no longer be processed because it has
+     * been reset or closed due to an error. A reset stream frees its slot in the limit on the number of active streams
+     * so, if the stream were left in the queue, the number of streams in the queue (and the memory they use) would not
+     * be limited. Streams that have started processing clean-up for themselves so are not affected but, if they still
+     * have work in the queue, they continue to count towards the limit on the number of concurrent streams until that
+     * work has been processed.
+     *
+     * @param stream the stream that has been reset or closed
+     */
+    void discardQueuedStream(Stream stream) {
+        if (queuedRunnableByStream == null) {
+            return;
+        }
+        StreamRunnable[] discarded = new StreamRunnable[1];
+        queuedRunnableByStream.computeIfPresent(Integer.valueOf(stream.getIdAsInt()), (id, runnables) -> {
+            StreamRunnable initial = null;
+            for (StreamRunnable streamRunnable : runnables) {
+                if (streamRunnable.isInitial()) {
+                    initial = streamRunnable;
+                    break;
+                }
+            }
+            if (initial == null || !queuedRunnable.remove(initial)) {
+                // Processing has started (or is about to). The processor will perform the clean-up.
+                retainedQueuedStreams.add(id);
+                return runnables;
+            }
+            // Processing of this stream will never start so no event for it can be processed
+            for (StreamRunnable streamRunnable : runnables) {
+                queuedRunnable.remove(streamRunnable);
+            }
+            // Any event queued for this stream (e.g. by the reset) was only retained until it was processed
+            retainedQueuedStreams.remove(id);
+            discarded[0] = initial;
+            return null;
+        });
+
+        if (discarded[0] != null) {
+            // Perform the clean-up that would have been performed by the processor
+            StreamProcessor streamProcessor = discarded[0].getProcessor();
+            streamProcessor.recycle();
+            stream.recycle();
+        }
+    }
+
+
+    private void removeFromQueueIndex(StreamRunnable streamRunnable) {
+        queuedRunnableByStream.computeIfPresent(Integer.valueOf(streamRunnable.getProcessor().getStream().getIdAsInt()),
+                (id, runnables) -> {
+                    runnables.remove(streamRunnable);
+                    if (runnables.isEmpty()) {
+                        retainedQueuedStreams.remove(id);
+                        return null;
+                    }
+                    return runnables;
+                });
     }
 
 
@@ -335,6 +445,19 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         try {
             switch(status) {
             case OPEN_READ:
+                if (!prefaceReceived) {
+                    /*
+                     * The connection preface is being read asynchronously (a direct HTTP/2 connection or a
+                     * connection that used ALPN) and has not been received yet. The read for it is already
+                     * pending and, once it has completed, frame processing will be started by a further call to
+                     * this method.
+                     *
+                     * Do not start reading frames now. Starting a read here would replace the read timeout that
+                     * applies while waiting for the preface.
+                     */
+                    result = SocketState.ASYNC_IO;
+                    break;
+                }
                 synchronized (socketWrapper) {
                     if (socketWrapper.canWrite()) {
                         // Only send a ping if there is no other data waiting to be sent.
@@ -547,6 +670,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         if (getStreamConcurrency() < protocol.getMaxConcurrentStreamExecution()) {
             StreamRunnable streamRunnable = queuedRunnable.poll();
             if (streamRunnable != null) {
+                removeFromQueueIndex(streamRunnable);
                 increaseStreamConcurrency();
                 socketWrapper.execute(streamRunnable);
             }
@@ -1235,7 +1359,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
-    private void close() {
+    void close() {
         ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
         if (previous == ConnectionState.CLOSED) {
             // Already closed
@@ -1247,6 +1371,18 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                 // The connection is closing. Close the associated streams as no
                 // longer required (also notifies any threads waiting for allocations).
                 ((Stream) stream).receiveReset(Http2Error.CANCEL.getCode());
+            }
+        }
+        /*
+         * Streams that are waiting to start processing never will so release them. Events queued for streams that have
+         * started processing (e.g. the error notification queued by the reset above) must still be processed as that is
+         * what cleans up the processor so those remain in the queue and are executed as slots become available.
+         */
+        if (queuedRunnable != null) {
+            for (StreamRunnable streamRunnable : queuedRunnable) {
+                if (streamRunnable.isInitial()) {
+                    discardQueuedStream(streamRunnable.getProcessor().getStream());
+                }
             }
         }
         try {
@@ -1771,7 +1907,8 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             if (stream.isActive()) {
                 if (stream.receivedEndOfHeaders()) {
 
-                    if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.get()) {
+                    if (localSettings.getMaxConcurrentStreams() < activeRemoteStreamCount.get() +
+                            retainedQueuedStreams.size()) {
                         decrementActiveRemoteStreamCount(stream);
                         // Ignoring maxConcurrentStreams increases the overhead count
                         increaseOverheadCount(FrameType.HEADERS);
@@ -1812,6 +1949,8 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             if (active) {
                 decrementActiveRemoteStreamCount(stream);
             }
+            // If processing of this stream has not started, it never will
+            discardQueuedStream(stream);
         }
     }
 
@@ -2003,6 +2142,38 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                  * connection.
                  */
                 throw new IllegalStateException(e);
+            }
+        }
+    }
+
+
+    /*
+     * Removes a stream that will not write any more data from the backlog along with its outstanding allocation
+     * request. Any allocation that was made to the stream but not used is cleared and returned so the caller can return
+     * it to the connection window. Without this, window granted later by the client is allocated to the dead stream.
+     */
+    int removeFromBackLog(Stream stream) {
+        // Same lock order as reserveWindowSize()
+        synchronized (stream) {
+            synchronized (this) {
+                if (backLogStreams.remove(stream)) {
+                    backLogSize -= stream.getConnectionAllocationRequested();
+                    stream.setConnectionAllocationRequested(0);
+                    /*
+                     * Children of the stream that are in the backlog are reached via the priority tree. Keep the
+                     * stream in the backlog as a parent (with no allocation request of its own) so they can still be
+                     * allocated to.
+                     */
+                    for (AbstractStream child : stream.getChildStreams()) {
+                        if (backLogStreams.contains(child)) {
+                            backLogStreams.add(stream);
+                            break;
+                        }
+                    }
+                }
+                int made = stream.getConnectionAllocationMade();
+                stream.setConnectionAllocationMade(0);
+                return made;
             }
         }
     }
